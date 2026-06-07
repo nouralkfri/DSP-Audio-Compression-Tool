@@ -22,6 +22,7 @@
             button2 = new Button();
             button1 = new Button();
             groupBox2 = new GroupBox();
+            btnPause = new Button();
             button4 = new Button();
             btnCancel = new Button();
             btnDecompresss = new Button();
@@ -85,6 +86,7 @@
             // 
             // groupBox2
             // 
+            groupBox2.Controls.Add(btnPause);
             groupBox2.Controls.Add(button4);
             groupBox2.Controls.Add(btnCancel);
             groupBox2.Controls.Add(btnDecompresss);
@@ -96,6 +98,16 @@
             groupBox2.TabIndex = 1;
             groupBox2.TabStop = false;
             groupBox2.Text = "Audio Preview";
+            // 
+            // btnPause
+            // 
+            btnPause.Location = new Point(140, 90);
+            btnPause.Name = "btnPause";
+            btnPause.Size = new Size(94, 29);
+            btnPause.TabIndex = 9;
+            btnPause.Text = "Unpause";
+            btnPause.UseVisualStyleBackColor = true;
+            btnPause.Click += btnPause_Click1;
             // 
             // button4
             // 
@@ -296,5 +308,6 @@
         private ProgressBar progressBar1;
         private Button btnCancel;
         private TextBox txtReport;
+        private Button btnPause;
     }
 }

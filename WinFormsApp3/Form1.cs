@@ -19,7 +19,8 @@ namespace WinFormsApp3
         private OxyPlot.WindowsForms.PlotView performancePlotView;
         private WaveOutEvent waveOut;
         private AudioFileReader audioReader;
-
+        // متغير ذكي لحفظ اللحظة الزمنية التي توقف عندها الصوت بدقة
+        private TimeSpan _pausedTimePosition = TimeSpan.Zero;
         private string selectedFilePath = "";
         private string compressedFilePath = "";
         private string decompressedFilePath = "";
@@ -28,14 +29,19 @@ namespace WinFormsApp3
         private CancellationTokenSource cts;
         private bool isProcessing = false;
 
+        // ─── للرسم الزمني الحقيقي ───────────────────────────────────────────
+        private PlotModel _liveModel;
+        private LineSeries _liveRatioSeries;
+        private LineSeries _liveSpeedSeries;
+        private int _livePoint = 0;
+        private Stopwatch _globalSw;
+
         public Form1()
         {
             InitializeComponent();
 
-            // ── عنوان النافذة ─────────────────────────────────────────
             this.Text = "Audio Compression Tool";
 
-            // ── OxyPlot chart ─────────────────────────────────────────
             performancePlotView = new OxyPlot.WindowsForms.PlotView
             {
                 Location = new System.Drawing.Point(520, 220),
@@ -44,12 +50,10 @@ namespace WinFormsApp3
             };
             this.Controls.Add(performancePlotView);
 
-            // ── Drag and Drop ─────────────────────────────────────────
             this.AllowDrop = true;
             this.DragEnter += new DragEventHandler(Form1_DragEnter);
             this.DragDrop += new DragEventHandler(Form1_DragDrop);
 
-            // ── Initial UI state ──────────────────────────────────────
             if (btnCancel != null) btnCancel.Enabled = false;
             if (progressBar1 != null) progressBar1.Value = 0;
 
@@ -60,7 +64,6 @@ namespace WinFormsApp3
                 txtReport.Size = new System.Drawing.Size(470, 150);
             }
 
-            // ── numQuantLevels ────────────────────────────────────────
             if (numQuantLevels != null)
             {
                 numQuantLevels.Minimum = 100;
@@ -69,8 +72,6 @@ namespace WinFormsApp3
                 numQuantLevels.Increment = 100;
             }
 
-
-            // ── Label فوق NumericUpDown (يتغير حسب الخوارزمية) ───────
             var lblParam = new Label
             {
                 Text = "Step Size / Quant Levels:",
@@ -81,7 +82,6 @@ namespace WinFormsApp3
             this.Controls.Add(lblParam);
             lblParam.BringToFront();
 
-            // تحديث lblParam عند تغيير الخوارزمية
             if (cmbAlgorithms != null)
             {
                 cmbAlgorithms.SelectedIndexChanged += (s, e) =>
@@ -96,9 +96,10 @@ namespace WinFormsApp3
                 };
             }
 
-            // ── Wire up buttons ───────────────────────────────────────
             if (btnCompress != null) btnCompress.Click += (s, e) => CompressAudioFile();
             if (btnDecompresss != null) btnDecompresss.Click += async (s, e) => await DecompressAudioFile();
+            // ضعه في نهاية دالة Form1() الرئيسية وليس داخل StopAudio
+            if (btnPause != null) btnPause.Click += (s, e) => btnPause_Click1(s, e);
         }
 
         #region 1. Drag and Drop & File Browsing
@@ -185,14 +186,48 @@ namespace WinFormsApp3
                 MessageBox.Show($"An error occurred during playback: {ex.Message}");
             }
         }
+        private void btnPause_Click1(object sender, EventArgs e)
+        {
+            // 1. إذا كان المشغل في حالة Pause مؤقت.. قم بعمل Unpause فوراً من نفس المكان
+            if (waveOut != null && waveOut.PlaybackState == PlaybackState.Paused)
+            {
+                waveOut.Play(); // Unpause
+                txtReport.Text += "\r\n[Audio Unpaused / Resumed]";
+            }
+            // 2. إذا كان الصوت مطفأً تماماً (بعد زر Stop).. افتح الملف واقفز فوراً للمكان المحفوظ
+            else if (waveOut == null || waveOut.PlaybackState == PlaybackState.Stopped)
+            {
+                if (string.IsNullOrEmpty(selectedFilePath) || !File.Exists(selectedFilePath))
+                {
+                    MessageBox.Show("Please select a valid audio file first!", "Warning");
+                    return;
+                }
+                try
+                {
+                    waveOut = new WaveOutEvent();
+                    audioReader = new AudioFileReader(selectedFilePath);
 
+                    // القفزة الصارمة لمكان التوقف لمنع الإعادة من البداية
+                    audioReader.CurrentTime = _pausedTimePosition;
+
+                    waveOut.Init(audioReader);
+                    waveOut.Play();
+                    txtReport.Text += $"\r\n[Audio Resumed from: {_pausedTimePosition:mm\\:ss\\.ff}]";
+                }
+                catch (Exception ex) { MessageBox.Show($"Error: {ex.Message}"); }
+            }
+        }
         private void btnStop_Click(object sender, EventArgs e) => StopAudio();
-
         private void StopAudio()
         {
+            if (audioReader != null && audioReader.CurrentTime > TimeSpan.Zero)
+            {
+                _pausedTimePosition = audioReader.CurrentTime; // حفظ لحظة الـ Stop
+            }
             if (waveOut != null) { waveOut.Stop(); waveOut.Dispose(); waveOut = null; }
             if (audioReader != null) { audioReader.Dispose(); audioReader = null; }
         }
+
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
@@ -218,8 +253,6 @@ namespace WinFormsApp3
 
         #region 4. Compression Algorithms
 
-        // ══ μ-Law ══════════════════════════════════════════════════════
-        // التكميم يُطبَّق مرة واحدة فقط هنا عند الضغط
         private byte LinearToMuLawSample(short sample, int quantLevels = 256)
         {
             const double MU = 255.0;
@@ -238,7 +271,6 @@ namespace WinFormsApp3
             return (byte)(((muLaw + 1.0) / 2.0) * 255.0);
         }
 
-        // فك الضغط بدون quantLevels — التكميم صار مرة وحدة عند الضغط فقط
         private short MuLawToLinearSample(byte muLawByte)
         {
             const double MU = 255.0;
@@ -249,8 +281,6 @@ namespace WinFormsApp3
             return (short)Math.Clamp(linear * 32768.0, short.MinValue, short.MaxValue);
         }
 
-        // ══ DPCM ═══════════════════════════════════════════════════════
-        // ✅ إصلاح: clamp مباشر بدون قسمة/ضرب 256 (كان يُبطل الضغط)
         private byte[] CompressDPCMWithProgress(short[] samples, CancellationToken token)
         {
             byte[] result = new byte[samples.Length];
@@ -266,7 +296,17 @@ namespace WinFormsApp3
                 prev = (short)Math.Clamp(prev + diff, short.MinValue, short.MaxValue);
 
                 if (i % reportInterval == 0)
-                    this.Invoke(new Action(() => progressBar1.Value = (int)((double)i / total * 100)));
+                {
+                    int pct = (int)((double)i / total * 100);
+                    double ratio = (double)(i + 1) / total * 50.0; // DPCM ~50%
+                    double speed = _globalSw.Elapsed.TotalSeconds > 0
+                        ? (i * 2.0 / 1024.0) / _globalSw.Elapsed.TotalSeconds : 0;
+                    this.Invoke(new Action(() =>
+                    {
+                        progressBar1.Value = pct;
+                        UpdateLiveChart(ratio, speed);
+                    }));
+                }
             }
             return result;
         }
@@ -285,8 +325,6 @@ namespace WinFormsApp3
             return result;
         }
 
-        // ══ PDC ════════════════════════════════════════════════════════
-        // معاملات التنبؤ الأكاديمية: 1.8 و 0.82 (أكثر دقة من 2 و 1)
         private byte[] CompressPDCWithProgress(short[] samples, CancellationToken token)
         {
             byte[] result = new byte[samples.Length];
@@ -306,7 +344,17 @@ namespace WinFormsApp3
                 x1 = (short)Math.Clamp(predicted + error, short.MinValue, short.MaxValue);
 
                 if (i % reportInterval == 0)
-                    this.Invoke(new Action(() => progressBar1.Value = (int)((double)i / total * 100)));
+                {
+                    int pct = (int)((double)i / total * 100);
+                    double ratio = (double)(i + 1) / total * 50.0;
+                    double speed = _globalSw.Elapsed.TotalSeconds > 0
+                        ? (i * 2.0 / 1024.0) / _globalSw.Elapsed.TotalSeconds : 0;
+                    this.Invoke(new Action(() =>
+                    {
+                        progressBar1.Value = pct;
+                        UpdateLiveChart(ratio, speed);
+                    }));
+                }
             }
             return result;
         }
@@ -346,6 +394,9 @@ namespace WinFormsApp3
             progressBar1.Value = 0;
             txtReport.Text = "Starting compression process...";
 
+            // تهيئة الرسم البياني الزمني الحقيقي
+            InitLiveChart();
+
             cts = new CancellationTokenSource();
             var token = cts.Token;
 
@@ -362,7 +413,7 @@ namespace WinFormsApp3
 
             bool isMuLaw = selectedAlgo.Contains("μ-Law") || selectedAlgo.Contains("Nonlinear");
 
-            Stopwatch stopwatch = Stopwatch.StartNew();
+            _globalSw = Stopwatch.StartNew();
             int originalSampleRate = 0;
             long originalBitRate = 0;
 
@@ -421,7 +472,6 @@ namespace WinFormsApp3
                             bw.Write(reader.WaveFormat.Channels);
                             bw.Write(sampleCount);
                             bw.Write(algoId);
-                            // حفظ القيمة الصحيحة: quantLevels لـ μ-Law، stepSize لغيرها
                             bw.Write(algoId == 0 ? (short)quantLevels : userStepSize);
                             bw.Write(finalCompressedData.Length);
                             bw.Write(finalCompressedData);
@@ -429,7 +479,7 @@ namespace WinFormsApp3
                     }
                 }, token);
 
-                stopwatch.Stop();
+                _globalSw.Stop();
 
                 using (var sfd = new SaveFileDialog())
                 {
@@ -458,9 +508,8 @@ namespace WinFormsApp3
                 double origSizeKB = (double)originalInfo.Length / 1024;
                 double compSizeKB = (double)compressedInfo.Length / 1024;
                 double savingRatio = (1.0 - (compSizeKB / origSizeKB)) * 100.0;
-                double processingSpeed = origSizeKB / (stopwatch.ElapsedMilliseconds / 1000.0);
+                double processingSpeed = origSizeKB / (_globalSw.ElapsedMilliseconds / 1000.0);
 
-                // التقرير يُظهر فقط المعامل المناسب للخوارزمية
                 string algoParam = isMuLaw
                     ? $"• Quantization Levels (μ-Law): {quantLevels}\r\n"
                     : $"• Step Size (DM/ADM/DPCM/PDC): {userStepSize}\r\n";
@@ -474,17 +523,20 @@ namespace WinFormsApp3
                     $"• Original File Size: {origSizeKB:F2} KB\r\n" +
                     $"• Compressed File Size: {compSizeKB:F2} KB\r\n" +
                     $"• Space Saving Ratio: {savingRatio:F2} %\r\n" +
-                    $"• Elapsed Time: {stopwatch.ElapsedMilliseconds} ms ({stopwatch.Elapsed.TotalSeconds:F2} sec)\r\n" +
+                    $"• Elapsed Time: {_globalSw.ElapsedMilliseconds} ms ({_globalSw.Elapsed.TotalSeconds:F2} sec)\r\n" +
                     $"• Processing Speed: {processingSpeed:F2} KB/Sec\r\n" +
                     $"==================================";
 
+                // تحديث نهائي للرسم البياني بالأرقام الحقيقية
                 UpdatePerformanceChart(savingRatio, processingSpeed);
+
+                progressBar1.Value = 100;
                 MessageBox.Show("Compression process completed successfully!", "Success",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (OperationCanceledException)
             {
-                stopwatch.Stop();
+                _globalSw.Stop();
                 txtReport.Text = "❌ Compression process was cancelled by the user.";
                 progressBar1.Value = 0;
                 if (File.Exists(tempCompressedPath)) File.Delete(tempCompressedPath);
@@ -493,7 +545,7 @@ namespace WinFormsApp3
             }
             catch (Exception ex)
             {
-                stopwatch.Stop();
+                _globalSw?.Stop();
                 MessageBox.Show($"Processing error: {ex.Message}");
             }
             finally
@@ -512,16 +564,23 @@ namespace WinFormsApp3
                 return;
             }
 
+            // ─── إصلاح: المستخدم يختار مكان الحفظ ────────────────────────────
+            string outputPath;
+            using (var sfd = new SaveFileDialog())
+            {
+                sfd.Filter = "Wave Files (*.wav)|*.wav";
+                sfd.FileName = "Decompressed_Result.wav";
+                sfd.Title = "Save Decompressed Audio";
+                if (sfd.ShowDialog() != DialogResult.OK) return;
+                outputPath = sfd.FileName;
+            }
+
             btnDecompresss.Enabled = false;
             progressBar1.Value = 0;
             txtReport.Text = "Decompressing audio signal and mapping frequency domain...";
 
             try
             {
-                string outputPath = Path.Combine(
-                    Path.GetDirectoryName(compressedFilePath),
-                    "Decompressed_Result.wav");
-
                 int sampleRate, channels, sampleCount, dataLength;
                 byte algoId;
                 short savedConfigValue;
@@ -551,7 +610,6 @@ namespace WinFormsApp3
                         return DecompressPDC(compressedData, sampleCount);
                     else
                     {
-                        // μ-Law: بدون quantLevels في فك الضغط
                         var result = new short[compressedData.Length];
                         for (int i = 0; i < compressedData.Length; i++)
                             result[i] = MuLawToLinearSample(compressedData[i]);
@@ -581,7 +639,7 @@ namespace WinFormsApp3
                 PlotAudioFrequencySpectrum();
 
                 txtReport.Text += "\r\n\r\n[Signal decompressed and frequency spectrum computed via FFT successfully]";
-                MessageBox.Show("Decompression and FFT spectrum plotting finished successfully!", "Success",
+                MessageBox.Show($"Decompression completed!\nSaved to: {outputPath}", "Success",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
@@ -609,10 +667,19 @@ namespace WinFormsApp3
             {
                 token.ThrowIfCancellationRequested();
                 compressedData[i] = LinearToMuLawSample(samples[i], quantLevels);
+
                 if (i % reportInterval == 0 || i == sampleCount - 1)
                 {
                     int pct = (int)(((double)i / sampleCount) * 100);
-                    this.Invoke(new Action(() => progressBar1.Value = pct));
+                    // نسبة الضغط الحقيقية = output / input = 1 byte / 2 bytes = 50%
+                    double ratio = 50.0;
+                    double speed = _globalSw != null && _globalSw.Elapsed.TotalSeconds > 0
+                        ? (i * 2.0 / 1024.0) / _globalSw.Elapsed.TotalSeconds : 0;
+                    this.Invoke(new Action(() =>
+                    {
+                        progressBar1.Value = pct;
+                        UpdateLiveChart(ratio, speed);
+                    }));
                 }
             }
             return compressedData;
@@ -643,7 +710,15 @@ namespace WinFormsApp3
                 if (i % reportInterval == 0 || i == sampleCount - 1)
                 {
                     int pct = (int)(((double)i / sampleCount) * 100);
-                    this.Invoke(new Action(() => progressBar1.Value = pct));
+                    // DM: 1 بت لكل عينة = 1/16 من الأصلي ≈ 93.75% توفير
+                    double ratio = 93.75;
+                    double speed = _globalSw != null && _globalSw.Elapsed.TotalSeconds > 0
+                        ? (i * 2.0 / 1024.0) / _globalSw.Elapsed.TotalSeconds : 0;
+                    this.Invoke(new Action(() =>
+                    {
+                        progressBar1.Value = pct;
+                        UpdateLiveChart(ratio, speed);
+                    }));
                 }
             }
 
@@ -652,7 +727,6 @@ namespace WinFormsApp3
             return bytes;
         }
 
-        // ADM: ترفع الخطوة تدريجياً عند التكرار وتخفضها تدريجياً عند التغيير
         private byte[] CompressAdaptiveDeltaWithProgress(short[] samples, CancellationToken token, short stepSize)
         {
             int sampleCount = samples.Length;
@@ -684,7 +758,14 @@ namespace WinFormsApp3
                 if (i % reportInterval == 0 || i == sampleCount - 1)
                 {
                     int pct = (int)(((double)i / sampleCount) * 100);
-                    this.Invoke(new Action(() => progressBar1.Value = pct));
+                    double ratio = 93.75; // ADM نفس DM: 1 بت لكل عينة
+                    double speed = _globalSw != null && _globalSw.Elapsed.TotalSeconds > 0
+                        ? (i * 2.0 / 1024.0) / _globalSw.Elapsed.TotalSeconds : 0;
+                    this.Invoke(new Action(() =>
+                    {
+                        progressBar1.Value = pct;
+                        UpdateLiveChart(ratio, speed);
+                    }));
                 }
             }
 
@@ -711,7 +792,6 @@ namespace WinFormsApp3
             return samples;
         }
 
-        // ADM Decompression: نفس منطق الضغط بالضبط
         private short[] DecompressAdaptiveDelta(byte[] compressedBytes, int sampleCount, short stepSize)
         {
             BitArray bits = new BitArray(compressedBytes);
@@ -741,38 +821,73 @@ namespace WinFormsApp3
         }
         #endregion
 
-        #region 7. OxyPlot Performance Chart
+        #region 7. Live Chart (Real-Time) + Final Chart
+        // ─── تهيئة الرسم قبل بدء الضغط ─────────────────────────────────────
+        private void InitLiveChart()
+        {
+            _livePoint = 0;
+            _liveModel = new PlotModel { Title = "Real-Time Performance" };
+
+            _liveRatioSeries = new LineSeries
+            {
+                Title = "Compression Ratio (%)",
+                Color = OxyColors.MediumSeaGreen,
+                MarkerType = MarkerType.None
+            };
+            _liveSpeedSeries = new LineSeries
+            {
+                Title = "Speed (KB/s ÷10)",
+                Color = OxyColors.DodgerBlue,
+                MarkerType = MarkerType.None
+            };
+
+            _liveModel.Series.Add(_liveRatioSeries);
+            _liveModel.Series.Add(_liveSpeedSeries);
+            _liveModel.Axes.Add(new LinearAxis { Position = AxisPosition.Bottom, Title = "Progress (%)" });
+            _liveModel.Axes.Add(new LinearAxis { Position = AxisPosition.Left, Title = "Value" });
+
+            performancePlotView.Model = _liveModel;
+        }
+
+        // ─── يُستدعى من داخل كل loop خوارزمية ──────────────────────────────
+        private void UpdateLiveChart(double ratio, double speed)
+        {
+            if (_liveModel == null) return;
+            _liveRatioSeries.Points.Add(new DataPoint(_livePoint, ratio));
+            _liveSpeedSeries.Points.Add(new DataPoint(_livePoint, speed / 10.0));
+            _livePoint++;
+            performancePlotView.InvalidatePlot(true);
+        }
+
+        // ─── رسم نهائي بعد انتهاء الضغط ─────────────────────────────────────
         private void UpdatePerformanceChart(double savingRatio, double processingSpeed)
         {
             if (performancePlotView == null) return;
 
-            var plotModel = new PlotModel { Title = "Performance Monitoring & Indicators" };
+            var plotModel = new PlotModel { Title = "Final Performance Summary" };
 
-            var seriesRatio = new LineSeries
+            var seriesRatio = new BarSeries
             {
                 Title = "Space Saving (%)",
-                Color = OxyColors.MediumSeaGreen,
-                MarkerType = MarkerType.Circle,
-                MarkerSize = 5
+                FillColor = OxyColors.MediumSeaGreen
             };
-            seriesRatio.Points.Add(new DataPoint(0, savingRatio));
+            seriesRatio.Items.Add(new BarItem { Value = savingRatio });
 
-            var seriesSpeed = new LineSeries
+            var seriesSpeed = new BarSeries
             {
-                Title = "Processing Speed (KB/s /10)",
-                Color = OxyColors.DodgerBlue,
-                MarkerType = MarkerType.Square,
-                MarkerSize = 5
+                Title = "Processing Speed (KB/s ÷10)",
+                FillColor = OxyColors.DodgerBlue
             };
-            seriesSpeed.Points.Add(new DataPoint(1, processingSpeed / 10));
+            seriesSpeed.Items.Add(new BarItem { Value = processingSpeed / 10.0 });
 
             plotModel.Series.Add(seriesRatio);
             plotModel.Series.Add(seriesSpeed);
-            plotModel.Axes.Add(new LinearAxis
+            plotModel.Axes.Add(new CategoryAxis
             {
-                Position = AxisPosition.Bottom,
-                Title = "Indicators (0: Saving | 1: Speed)"
+                Position = AxisPosition.Left,
+                Labels = { "Space Saving", "Speed /10" }
             });
+            plotModel.Axes.Add(new LinearAxis { Position = AxisPosition.Bottom });
 
             performancePlotView.Model = plotModel;
         }
@@ -791,8 +906,6 @@ namespace WinFormsApp3
                     reader.Read(buffer, 0, buffer.Length);
 
                     int sampleCount = buffer.Length / 2;
-
-                    // تحديد max 65536 عينة للـ FFT لتجنب OutOfMemoryException
                     int fftSize = Math.Min(sampleCount, 65536);
 
                     float[] samples = new float[fftSize];
@@ -832,5 +945,7 @@ namespace WinFormsApp3
             }
         }
         #endregion
+
+        
     }
 }
